@@ -1,0 +1,307 @@
+(define-constant CONTRACT_OWNER tx-sender)
+(define-constant ERR_NOT_AUTHORIZED (err u100))
+(define-constant ERR_PROPERTY_NOT_FOUND (err u101))
+(define-constant ERR_PROPERTY_ALREADY_EXISTS (err u102))
+(define-constant ERR_INSUFFICIENT_DEPOSIT (err u103))
+(define-constant ERR_PROPERTY_NOT_AVAILABLE (err u104))
+(define-constant ERR_RENTAL_NOT_FOUND (err u105))
+(define-constant ERR_RENTAL_EXPIRED (err u106))
+(define-constant ERR_RENTAL_ACTIVE (err u107))
+(define-constant ERR_NOT_TENANT (err u108))
+(define-constant ERR_INVALID_DURATION (err u109))
+(define-constant ERR_TRANSFER_FAILED (err u110))
+(define-constant ERR_RATING_EXISTS (err u111))
+(define-constant ERR_INVALID_RATING (err u112))
+(define-constant ERR_RENTAL_NOT_COMPLETED (err u113))
+(define-constant ERR_CANNOT_RATE_SELF (err u114))
+
+(define-map tenant-ratings
+  { rater: principal, rated: principal, rental-id: uint }
+  {
+    rating: uint,
+    comment: (string-ascii 256),
+    timestamp: uint
+  }
+)
+
+(define-map landlord-ratings
+  { rater: principal, rated: principal, rental-id: uint }
+  {
+    rating: uint,
+    comment: (string-ascii 256),
+    timestamp: uint
+  }
+)
+
+(define-map properties
+  { property-id: uint }
+  {
+    owner: principal,
+    rent-price: uint,
+    deposit-amount: uint,
+    is-available: bool,
+    description: (string-ascii 256)
+  }
+)
+
+(define-map rentals
+  { rental-id: uint }
+  {
+    property-id: uint,
+    tenant: principal,
+    start-block: uint,
+    end-block: uint,
+    rent-paid: uint,
+    deposit-paid: uint,
+    is-active: bool
+  }
+)
+
+(define-data-var next-property-id uint u1)
+(define-data-var next-rental-id uint u1)
+
+(define-public (create-property (rent-price uint) (deposit-amount uint) (description (string-ascii 256)))
+  (let
+    (
+      (property-id (var-get next-property-id))
+    )
+    (asserts! (> rent-price u0) ERR_NOT_AUTHORIZED)
+    (asserts! (> deposit-amount u0) ERR_NOT_AUTHORIZED)
+    (map-set properties
+      { property-id: property-id }
+      {
+        owner: tx-sender,
+        rent-price: rent-price,
+        deposit-amount: deposit-amount,
+        is-available: true,
+        description: description
+      }
+    )
+    (var-set next-property-id (+ property-id u1))
+    (ok property-id)
+  )
+)
+
+(define-public (rent-property (property-id uint) (duration-blocks uint))
+  (let
+    (
+      (property (unwrap! (map-get? properties { property-id: property-id }) ERR_PROPERTY_NOT_FOUND))
+      (rental-id (var-get next-rental-id))
+      (total-cost (+ (get rent-price property) (get deposit-amount property)))
+      (end-block (+ stacks-block-height duration-blocks))
+    )
+    (asserts! (get is-available property) ERR_PROPERTY_NOT_AVAILABLE)
+    (asserts! (> duration-blocks u0) ERR_INVALID_DURATION)
+    (asserts! (not (is-eq tx-sender (get owner property))) ERR_NOT_AUTHORIZED)
+    
+    (try! (stx-transfer? total-cost tx-sender (as-contract tx-sender)))
+    
+    (map-set properties
+      { property-id: property-id }
+      (merge property { is-available: false })
+    )
+    
+    (map-set rentals
+      { rental-id: rental-id }
+      {
+        property-id: property-id,
+        tenant: tx-sender,
+        start-block: stacks-block-height,
+        end-block: end-block,
+        rent-paid: (get rent-price property),
+        deposit-paid: (get deposit-amount property),
+        is-active: true
+      }
+    )
+    
+    (var-set next-rental-id (+ rental-id u1))
+    (ok rental-id)
+  )
+)
+
+(define-public (end-rental (rental-id uint) (damage-deduction uint))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+      (deposit-return (- (get deposit-paid rental) damage-deduction))
+    )
+    (asserts! (is-eq tx-sender (get owner property)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active rental) ERR_RENTAL_ACTIVE)
+    (asserts! (<= damage-deduction (get deposit-paid rental)) ERR_INSUFFICIENT_DEPOSIT)
+    
+    (map-set rentals
+      { rental-id: rental-id }
+      (merge rental { is-active: false })
+    )
+    
+    (map-set properties
+      { property-id: (get property-id rental) }
+      (merge property { is-available: true })
+    )
+    
+    (if (> deposit-return u0)
+      (try! (as-contract (stx-transfer? deposit-return tx-sender (get tenant rental))))
+      true
+    )
+    
+    (if (> damage-deduction u0)
+      (try! (as-contract (stx-transfer? damage-deduction tx-sender (get owner property))))
+      true
+    )
+    
+    (try! (as-contract (stx-transfer? (get rent-paid rental) tx-sender (get owner property))))
+    
+    (ok true)
+  )
+)
+
+(define-public (extend-rental (rental-id uint) (additional-blocks uint))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+      (additional-rent (* (get rent-price property) (/ additional-blocks u144)))
+    )
+    (asserts! (is-eq tx-sender (get tenant rental)) ERR_NOT_TENANT)
+    (asserts! (get is-active rental) ERR_RENTAL_ACTIVE)
+    (asserts! (> additional-blocks u0) ERR_INVALID_DURATION)
+    
+    (try! (stx-transfer? additional-rent tx-sender (as-contract tx-sender)))
+    
+    (map-set rentals
+      { rental-id: rental-id }
+      (merge rental 
+        { 
+          end-block: (+ (get end-block rental) additional-blocks),
+          rent-paid: (+ (get rent-paid rental) additional-rent)
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (emergency-evict (rental-id uint))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get owner property)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active rental) ERR_RENTAL_ACTIVE)
+    
+    (map-set rentals
+      { rental-id: rental-id }
+      (merge rental { is-active: false })
+    )
+    
+    (map-set properties
+      { property-id: (get property-id rental) }
+      (merge property { is-available: true })
+    )
+    
+    (try! (as-contract (stx-transfer? (get rent-paid rental) tx-sender (get owner property))))
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-property (property-id uint))
+  (map-get? properties { property-id: property-id })
+)
+
+(define-read-only (get-rental (rental-id uint))
+  (map-get? rentals { rental-id: rental-id })
+)
+
+(define-read-only (is-rental-expired (rental-id uint))
+  (match (map-get? rentals { rental-id: rental-id })
+    rental (ok (>= stacks-block-height (get end-block rental)))
+    ERR_RENTAL_NOT_FOUND
+  )
+)
+
+(define-read-only (get-rental-time-remaining (rental-id uint))
+  (match (map-get? rentals { rental-id: rental-id })
+    rental 
+      (if (>= stacks-block-height (get end-block rental))
+        (ok u0)
+        (ok (- (get end-block rental) stacks-block-height))
+      )
+    ERR_RENTAL_NOT_FOUND
+  )
+)
+
+(define-read-only (get-contract-balance)
+  (stx-get-balance (as-contract tx-sender))
+)
+
+(define-read-only (get-next-property-id)
+  (var-get next-property-id)
+)
+
+(define-read-only (get-next-rental-id)
+  (var-get next-rental-id)
+)
+
+(define-public (rate-tenant (rental-id uint) (rating uint) (comment (string-ascii 256)))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+      (tenant (get tenant rental))
+    )
+    (asserts! (is-eq tx-sender (get owner property)) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get is-active rental)) ERR_RENTAL_NOT_COMPLETED)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+    (asserts! (not (is-eq tx-sender tenant)) ERR_CANNOT_RATE_SELF)
+    (asserts! (is-none (map-get? tenant-ratings { rater: tx-sender, rated: tenant, rental-id: rental-id })) ERR_RATING_EXISTS)
+    
+    (map-set tenant-ratings
+      { rater: tx-sender, rated: tenant, rental-id: rental-id }
+      {
+        rating: rating,
+        comment: comment,
+        timestamp: stacks-block-height
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (rate-landlord (rental-id uint) (rating uint) (comment (string-ascii 256)))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+      (landlord (get owner property))
+    )
+    (asserts! (is-eq tx-sender (get tenant rental)) ERR_NOT_TENANT)
+    (asserts! (not (get is-active rental)) ERR_RENTAL_NOT_COMPLETED)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+    (asserts! (not (is-eq tx-sender landlord)) ERR_CANNOT_RATE_SELF)
+    (asserts! (is-none (map-get? landlord-ratings { rater: tx-sender, rated: landlord, rental-id: rental-id })) ERR_RATING_EXISTS)
+    
+    (map-set landlord-ratings
+      { rater: tx-sender, rated: landlord, rental-id: rental-id }
+      {
+        rating: rating,
+        comment: comment,
+        timestamp: stacks-block-height
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-tenant-rating (rater principal) (rated principal) (rental-id uint))
+  (map-get? tenant-ratings { rater: rater, rated: rated, rental-id: rental-id })
+)
+
+(define-read-only (get-landlord-rating (rater principal) (rated principal) (rental-id uint))
+  (map-get? landlord-ratings { rater: rater, rated: rated, rental-id: rental-id })
+)
