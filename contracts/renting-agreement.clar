@@ -10,6 +10,28 @@
 (define-constant ERR_NOT_TENANT (err u108))
 (define-constant ERR_INVALID_DURATION (err u109))
 (define-constant ERR_TRANSFER_FAILED (err u110))
+(define-constant ERR_RATING_EXISTS (err u111))
+(define-constant ERR_INVALID_RATING (err u112))
+(define-constant ERR_RENTAL_NOT_COMPLETED (err u113))
+(define-constant ERR_CANNOT_RATE_SELF (err u114))
+
+(define-map tenant-ratings
+  { rater: principal, rated: principal, rental-id: uint }
+  {
+    rating: uint,
+    comment: (string-ascii 256),
+    timestamp: uint
+  }
+)
+
+(define-map landlord-ratings
+  { rater: principal, rated: principal, rental-id: uint }
+  {
+    rating: uint,
+    comment: (string-ascii 256),
+    timestamp: uint
+  }
+)
 
 (define-map properties
   { property-id: uint }
@@ -222,4 +244,64 @@
 
 (define-read-only (get-next-rental-id)
   (var-get next-rental-id)
+)
+
+(define-public (rate-tenant (rental-id uint) (rating uint) (comment (string-ascii 256)))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+      (tenant (get tenant rental))
+    )
+    (asserts! (is-eq tx-sender (get owner property)) ERR_NOT_AUTHORIZED)
+    (asserts! (not (get is-active rental)) ERR_RENTAL_NOT_COMPLETED)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+    (asserts! (not (is-eq tx-sender tenant)) ERR_CANNOT_RATE_SELF)
+    (asserts! (is-none (map-get? tenant-ratings { rater: tx-sender, rated: tenant, rental-id: rental-id })) ERR_RATING_EXISTS)
+    
+    (map-set tenant-ratings
+      { rater: tx-sender, rated: tenant, rental-id: rental-id }
+      {
+        rating: rating,
+        comment: comment,
+        timestamp: stacks-block-height
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (rate-landlord (rental-id uint) (rating uint) (comment (string-ascii 256)))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+      (landlord (get owner property))
+    )
+    (asserts! (is-eq tx-sender (get tenant rental)) ERR_NOT_TENANT)
+    (asserts! (not (get is-active rental)) ERR_RENTAL_NOT_COMPLETED)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+    (asserts! (not (is-eq tx-sender landlord)) ERR_CANNOT_RATE_SELF)
+    (asserts! (is-none (map-get? landlord-ratings { rater: tx-sender, rated: landlord, rental-id: rental-id })) ERR_RATING_EXISTS)
+    
+    (map-set landlord-ratings
+      { rater: tx-sender, rated: landlord, rental-id: rental-id }
+      {
+        rating: rating,
+        comment: comment,
+        timestamp: stacks-block-height
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-tenant-rating (rater principal) (rated principal) (rental-id uint))
+  (map-get? tenant-ratings { rater: rater, rated: rated, rental-id: rental-id })
+)
+
+(define-read-only (get-landlord-rating (rater principal) (rated principal) (rental-id uint))
+  (map-get? landlord-ratings { rater: rater, rated: rated, rental-id: rental-id })
 )
