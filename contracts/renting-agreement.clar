@@ -14,6 +14,35 @@
 (define-constant ERR_INVALID_RATING (err u112))
 (define-constant ERR_RENTAL_NOT_COMPLETED (err u113))
 (define-constant ERR_CANNOT_RATE_SELF (err u114))
+(define-constant ERR_MAINTENANCE_NOT_FOUND (err u115))
+(define-constant ERR_INVALID_PRIORITY (err u116))
+(define-constant ERR_REQUEST_ALREADY_COMPLETED (err u117))
+(define-constant ERR_REQUEST_NOT_PENDING (err u118))
+
+(define-constant PRIORITY_LOW u1)
+(define-constant PRIORITY_MEDIUM u2)
+(define-constant PRIORITY_HIGH u3)
+(define-constant PRIORITY_EMERGENCY u4)
+
+(define-constant STATUS_PENDING u1)
+(define-constant STATUS_IN_PROGRESS u2)
+(define-constant STATUS_COMPLETED u3)
+
+(define-map maintenance-requests
+  { request-id: uint }
+  {
+    rental-id: uint,
+    tenant: principal,
+    landlord: principal,
+    description: (string-ascii 512),
+    priority: uint,
+    status: uint,
+    estimated-cost: uint,
+    actual-cost: uint,
+    created-at: uint,
+    updated-at: uint
+  }
+)
 
 (define-map tenant-ratings
   { rater: principal, rated: principal, rental-id: uint }
@@ -59,6 +88,7 @@
 
 (define-data-var next-property-id uint u1)
 (define-data-var next-rental-id uint u1)
+(define-data-var next-maintenance-id uint u1)
 
 (define-public (create-property (rent-price uint) (deposit-amount uint) (description (string-ascii 256)))
   (let
@@ -304,4 +334,90 @@
 
 (define-read-only (get-landlord-rating (rater principal) (rated principal) (rental-id uint))
   (map-get? landlord-ratings { rater: rater, rated: rated, rental-id: rental-id })
+)
+
+(define-public (submit-maintenance-request (rental-id uint) (description (string-ascii 512)) (priority uint))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+      (request-id (var-get next-maintenance-id))
+    )
+    (asserts! (is-eq tx-sender (get tenant rental)) ERR_NOT_TENANT)
+    (asserts! (get is-active rental) ERR_RENTAL_ACTIVE)
+    (asserts! (and (>= priority PRIORITY_LOW) (<= priority PRIORITY_EMERGENCY)) ERR_INVALID_PRIORITY)
+    
+    (map-set maintenance-requests
+      { request-id: request-id }
+      {
+        rental-id: rental-id,
+        tenant: tx-sender,
+        landlord: (get owner property),
+        description: description,
+        priority: priority,
+        status: STATUS_PENDING,
+        estimated-cost: u0,
+        actual-cost: u0,
+        created-at: stacks-block-height,
+        updated-at: stacks-block-height
+      }
+    )
+    
+    (var-set next-maintenance-id (+ request-id u1))
+    (ok request-id)
+  )
+)
+
+(define-public (respond-maintenance-request (request-id uint) (estimated-cost uint))
+  (let
+    (
+      (request (unwrap! (map-get? maintenance-requests { request-id: request-id }) ERR_MAINTENANCE_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get landlord request)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status request) STATUS_PENDING) ERR_REQUEST_NOT_PENDING)
+    
+    (map-set maintenance-requests
+      { request-id: request-id }
+      (merge request 
+        {
+          status: STATUS_IN_PROGRESS,
+          estimated-cost: estimated-cost,
+          updated-at: stacks-block-height
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (complete-maintenance-request (request-id uint) (actual-cost uint))
+  (let
+    (
+      (request (unwrap! (map-get? maintenance-requests { request-id: request-id }) ERR_MAINTENANCE_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get landlord request)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status request) STATUS_IN_PROGRESS) ERR_REQUEST_NOT_PENDING)
+    
+    (map-set maintenance-requests
+      { request-id: request-id }
+      (merge request 
+        {
+          status: STATUS_COMPLETED,
+          actual-cost: actual-cost,
+          updated-at: stacks-block-height
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-maintenance-request (request-id uint))
+  (map-get? maintenance-requests { request-id: request-id })
+)
+
+(define-read-only (get-next-maintenance-id)
+  (var-get next-maintenance-id)
 )
