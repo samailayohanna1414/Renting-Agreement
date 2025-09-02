@@ -18,6 +18,15 @@
 (define-constant ERR_INVALID_PRIORITY (err u116))
 (define-constant ERR_REQUEST_ALREADY_COMPLETED (err u117))
 (define-constant ERR_REQUEST_NOT_PENDING (err u118))
+(define-constant ERR_PAYMENT_NOT_FOUND (err u119))
+(define-constant ERR_PAYMENT_ALREADY_EXISTS (err u120))
+(define-constant ERR_INSUFFICIENT_PAYMENT (err u121))
+(define-constant ERR_PAYMENT_NOT_DUE (err u122))
+
+(define-constant PAYMENT_STATUS_PENDING u1)
+(define-constant PAYMENT_STATUS_PAID u2)
+(define-constant PAYMENT_STATUS_LATE u3)
+(define-constant PAYMENT_STATUS_OVERDUE u4)
 
 (define-constant PRIORITY_LOW u1)
 (define-constant PRIORITY_MEDIUM u2)
@@ -41,6 +50,20 @@
     actual-cost: uint,
     created-at: uint,
     updated-at: uint
+  }
+)
+
+(define-map rent-payments
+  { rental-id: uint, period: uint }
+  {
+    tenant: principal,
+    landlord: principal,
+    amount-due: uint,
+    amount-paid: uint,
+    due-block: uint,
+    paid-block: uint,
+    status: uint,
+    is-late: bool
   }
 )
 
@@ -420,4 +443,115 @@
 
 (define-read-only (get-next-maintenance-id)
   (var-get next-maintenance-id)
+)
+
+(define-public (create-rent-payment (rental-id uint) (period uint) (amount-due uint) (due-block uint))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get owner property)) ERR_NOT_AUTHORIZED)
+    (asserts! (get is-active rental) ERR_RENTAL_ACTIVE)
+    (asserts! (> amount-due u0) ERR_INSUFFICIENT_PAYMENT)
+    (asserts! (is-none (map-get? rent-payments { rental-id: rental-id, period: period })) ERR_PAYMENT_ALREADY_EXISTS)
+    
+    (map-set rent-payments
+      { rental-id: rental-id, period: period }
+      {
+        tenant: (get tenant rental),
+        landlord: (get owner property),
+        amount-due: amount-due,
+        amount-paid: u0,
+        due-block: due-block,
+        paid-block: u0,
+        status: PAYMENT_STATUS_PENDING,
+        is-late: false
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (pay-rent (rental-id uint) (period uint))
+  (let
+    (
+      (payment (unwrap! (map-get? rent-payments { rental-id: rental-id, period: period }) ERR_PAYMENT_NOT_FOUND))
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get tenant payment)) ERR_NOT_TENANT)
+    (asserts! (is-eq (get status payment) PAYMENT_STATUS_PENDING) ERR_PAYMENT_ALREADY_EXISTS)
+    (asserts! (get is-active rental) ERR_RENTAL_ACTIVE)
+    
+    (try! (stx-transfer? (get amount-due payment) tx-sender (as-contract tx-sender)))
+    
+    (map-set rent-payments
+      { rental-id: rental-id, period: period }
+      (merge payment
+        {
+          amount-paid: (get amount-due payment),
+          paid-block: stacks-block-height,
+          status: PAYMENT_STATUS_PAID,
+          is-late: (> stacks-block-height (get due-block payment))
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (mark-payment-late (rental-id uint) (period uint))
+  (let
+    (
+      (payment (unwrap! (map-get? rent-payments { rental-id: rental-id, period: period }) ERR_PAYMENT_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get landlord payment)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status payment) PAYMENT_STATUS_PENDING) ERR_PAYMENT_ALREADY_EXISTS)
+    (asserts! (> stacks-block-height (get due-block payment)) ERR_PAYMENT_NOT_DUE)
+    
+    (map-set rent-payments
+      { rental-id: rental-id, period: period }
+      (merge payment { status: PAYMENT_STATUS_LATE })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (withdraw-rent-payment (rental-id uint) (period uint))
+  (let
+    (
+      (payment (unwrap! (map-get? rent-payments { rental-id: rental-id, period: period }) ERR_PAYMENT_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get landlord payment)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status payment) PAYMENT_STATUS_PAID) ERR_PAYMENT_NOT_FOUND)
+    
+    (try! (as-contract (stx-transfer? (get amount-paid payment) tx-sender (get landlord payment))))
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-rent-payment (rental-id uint) (period uint))
+  (map-get? rent-payments { rental-id: rental-id, period: period })
+)
+
+(define-read-only (get-payment-status (rental-id uint) (period uint))
+  (match (map-get? rent-payments { rental-id: rental-id, period: period })
+    payment (ok (get status payment))
+    ERR_PAYMENT_NOT_FOUND
+  )
+)
+
+(define-read-only (is-payment-overdue (rental-id uint) (period uint))
+  (match (map-get? rent-payments { rental-id: rental-id, period: period })
+    payment 
+      (ok (and 
+        (is-eq (get status payment) PAYMENT_STATUS_PENDING)
+        (> stacks-block-height (+ (get due-block payment) u144))
+      ))
+    ERR_PAYMENT_NOT_FOUND
+  )
 )
