@@ -22,6 +22,21 @@
 (define-constant ERR_PAYMENT_ALREADY_EXISTS (err u120))
 (define-constant ERR_INSUFFICIENT_PAYMENT (err u121))
 (define-constant ERR_PAYMENT_NOT_DUE (err u122))
+(define-constant ERR_INSPECTION_NOT_FOUND (err u123))
+(define-constant ERR_INSPECTION_ALREADY_EXISTS (err u124))
+(define-constant ERR_ALREADY_ACKNOWLEDGED (err u125))
+(define-constant ERR_INVALID_INSPECTION_TYPE (err u126))
+
+(define-constant INSPECTION_TYPE_MOVE_IN u1)
+(define-constant INSPECTION_TYPE_MOVE_OUT u2)
+(define-constant INSPECTION_TYPE_ROUTINE u3)
+(define-constant INSPECTION_TYPE_EMERGENCY u4)
+
+(define-constant CONDITION_EXCELLENT u5)
+(define-constant CONDITION_GOOD u4)
+(define-constant CONDITION_FAIR u3)
+(define-constant CONDITION_POOR u2)
+(define-constant CONDITION_DAMAGED u1)
 
 (define-constant PAYMENT_STATUS_PENDING u1)
 (define-constant PAYMENT_STATUS_PAID u2)
@@ -64,6 +79,24 @@
     paid-block: uint,
     status: uint,
     is-late: bool
+  }
+)
+
+(define-map property-inspections
+  { inspection-id: uint }
+  {
+    rental-id: uint,
+    property-id: uint,
+    inspector: principal,
+    tenant: principal,
+    inspection-type: uint,
+    condition-rating: uint,
+    notes: (string-ascii 512),
+    evidence-link: (string-ascii 256),
+    inspection-date: uint,
+    tenant-acknowledged: bool,
+    tenant-disputed: bool,
+    dispute-notes: (string-ascii 512)
   }
 )
 
@@ -112,6 +145,7 @@
 (define-data-var next-property-id uint u1)
 (define-data-var next-rental-id uint u1)
 (define-data-var next-maintenance-id uint u1)
+(define-data-var next-inspection-id uint u1)
 
 (define-public (create-property (rent-price uint) (deposit-amount uint) (description (string-ascii 256)))
   (let
@@ -553,5 +587,102 @@
         (> stacks-block-height (+ (get due-block payment) u144))
       ))
     ERR_PAYMENT_NOT_FOUND
+  )
+)
+
+(define-public (create-inspection (rental-id uint) (inspection-type uint) (condition-rating uint) (notes (string-ascii 512)) (evidence-link (string-ascii 256)))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+      (inspection-id (var-get next-inspection-id))
+    )
+    (asserts! (is-eq tx-sender (get owner property)) ERR_NOT_AUTHORIZED)
+    (asserts! (and (>= inspection-type INSPECTION_TYPE_MOVE_IN) (<= inspection-type INSPECTION_TYPE_EMERGENCY)) ERR_INVALID_INSPECTION_TYPE)
+    (asserts! (and (>= condition-rating CONDITION_DAMAGED) (<= condition-rating CONDITION_EXCELLENT)) ERR_INVALID_RATING)
+    
+    (map-set property-inspections
+      { inspection-id: inspection-id }
+      {
+        rental-id: rental-id,
+        property-id: (get property-id rental),
+        inspector: tx-sender,
+        tenant: (get tenant rental),
+        inspection-type: inspection-type,
+        condition-rating: condition-rating,
+        notes: notes,
+        evidence-link: evidence-link,
+        inspection-date: stacks-block-height,
+        tenant-acknowledged: false,
+        tenant-disputed: false,
+        dispute-notes: ""
+      }
+    )
+    
+    (var-set next-inspection-id (+ inspection-id u1))
+    (ok inspection-id)
+  )
+)
+
+(define-public (acknowledge-inspection (inspection-id uint))
+  (let
+    (
+      (inspection (unwrap! (map-get? property-inspections { inspection-id: inspection-id }) ERR_INSPECTION_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get tenant inspection)) ERR_NOT_TENANT)
+    (asserts! (not (get tenant-acknowledged inspection)) ERR_ALREADY_ACKNOWLEDGED)
+    (asserts! (not (get tenant-disputed inspection)) ERR_ALREADY_ACKNOWLEDGED)
+    
+    (map-set property-inspections
+      { inspection-id: inspection-id }
+      (merge inspection { tenant-acknowledged: true })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (dispute-inspection (inspection-id uint) (dispute-notes (string-ascii 512)))
+  (let
+    (
+      (inspection (unwrap! (map-get? property-inspections { inspection-id: inspection-id }) ERR_INSPECTION_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get tenant inspection)) ERR_NOT_TENANT)
+    (asserts! (not (get tenant-acknowledged inspection)) ERR_ALREADY_ACKNOWLEDGED)
+    (asserts! (not (get tenant-disputed inspection)) ERR_ALREADY_ACKNOWLEDGED)
+    
+    (map-set property-inspections
+      { inspection-id: inspection-id }
+      (merge inspection 
+        {
+          tenant-disputed: true,
+          dispute-notes: dispute-notes
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-inspection (inspection-id uint))
+  (map-get? property-inspections { inspection-id: inspection-id })
+)
+
+(define-read-only (get-next-inspection-id)
+  (var-get next-inspection-id)
+)
+
+(define-read-only (is-inspection-disputed (inspection-id uint))
+  (match (map-get? property-inspections { inspection-id: inspection-id })
+    inspection (ok (get tenant-disputed inspection))
+    ERR_INSPECTION_NOT_FOUND
+  )
+)
+
+(define-read-only (is-inspection-acknowledged (inspection-id uint))
+  (match (map-get? property-inspections { inspection-id: inspection-id })
+    inspection (ok (get tenant-acknowledged inspection))
+    ERR_INSPECTION_NOT_FOUND
   )
 )
