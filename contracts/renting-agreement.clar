@@ -26,6 +26,7 @@
 (define-constant ERR_INSPECTION_ALREADY_EXISTS (err u124))
 (define-constant ERR_ALREADY_ACKNOWLEDGED (err u125))
 (define-constant ERR_INVALID_INSPECTION_TYPE (err u126))
+ (define-constant ERR_RENTAL_NOT_EXPIRED (err u127))
 
 (define-constant INSPECTION_TYPE_MOVE_IN u1)
 (define-constant INSPECTION_TYPE_MOVE_OUT u2)
@@ -684,5 +685,26 @@
   (match (map-get? property-inspections { inspection-id: inspection-id })
     inspection (ok (get tenant-acknowledged inspection))
     ERR_INSPECTION_NOT_FOUND
+  )
+)
+
+(define-public (close-expired-rental-by-tenant (rental-id uint))
+  (let
+    (
+      (rental (unwrap! (map-get? rentals { rental-id: rental-id }) ERR_RENTAL_NOT_FOUND))
+      (property (unwrap! (map-get? properties { property-id: (get property-id rental) }) ERR_PROPERTY_NOT_FOUND))
+      (deposit-return (get deposit-paid rental))
+    )
+    (asserts! (is-eq tx-sender (get tenant rental)) ERR_NOT_TENANT)
+    (asserts! (get is-active rental) ERR_RENTAL_ACTIVE)
+    (asserts! (>= stacks-block-height (get end-block rental)) ERR_RENTAL_NOT_EXPIRED)
+    (map-set rentals { rental-id: rental-id } (merge rental { is-active: false }))
+    (map-set properties { property-id: (get property-id rental) } (merge property { is-available: true }))
+    (if (> deposit-return u0)
+      (try! (as-contract (stx-transfer? deposit-return tx-sender (get tenant rental))))
+      true
+    )
+    (try! (as-contract (stx-transfer? (get rent-paid rental) tx-sender (get owner property))))
+    (ok true)
   )
 )
